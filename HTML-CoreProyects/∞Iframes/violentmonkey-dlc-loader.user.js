@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ∞Iframes DLC — Video Skip Buttons Loader
 // @namespace    https://misterbartra.github.io
-// @version      1.2.0
+// @version      1.3.0
 // @description  Carga e instancia el sistema DLC (skip-buttons, auto-skip, loop, modifiers, chapters) en cualquier página con videos embebidos fuera del dominio local. Conecta señales para saltar OP/ED, aplicar loop, velocidad, mute y capítulos. Soporte multi-proveedor y matrices 2D anidables.
 // @author       MisterBartra
 // @match        *://*/*
@@ -84,13 +84,13 @@
 
     const RAW_BASE = 'https://raw.githubusercontent.com/MisterBartra/misterbartra.github.io/main/HTML-CoreProyects/%E2%88%9EIframes/src/dlc';
     const DLC_SCRIPTS = [
-        'core-engine.js',
-        'skip-buttons.js',
-        'auto-skip.js',
-        'auto-advance.js',
-        'video-loop.js',
-        'video-modifiers.js',
-        'video-chapters.js'
+        { file: 'core-engine.js', globalKey: 'dlcCoreEngine' },
+        { file: 'skip-buttons.js', globalKey: 'skipButtonsDLC' },
+        { file: 'auto-skip.js', globalKey: 'autoSkipDLC' },
+        { file: 'auto-advance.js', globalKey: 'autoAdvanceDLC' },
+        { file: 'video-loop.js', globalKey: 'videoLoopDLC' },
+        { file: 'video-modifiers.js', globalKey: 'videoModifiersDLC' },
+        { file: 'video-chapters.js', globalKey: 'videoChaptersDLC' }
     ];
 
     // =========================================================================
@@ -321,13 +321,17 @@
             }
         }
 
+        const cell = element.closest ? element.closest('.iframe-cell') : null;
+        const coordX = cell && cell.dataset.x !== undefined ? parseInt(cell.dataset.x, 10) : 0;
+        const coordY = cell && cell.dataset.y !== undefined ? parseInt(cell.dataset.y, 10) : 0;
+
         document.dispatchEvent(new CustomEvent('matrixItemRendered', {
             detail: {
                 element: element,
                 url: urlWithHash,
                 wrapper: element.parentElement,
-                x: 0,
-                y: 0,
+                x: isNaN(coordX) ? 0 : coordX,
+                y: isNaN(coordY) ? 0 : coordY,
                 isNested: false
             }
         }));
@@ -546,6 +550,7 @@
                 <div class="vm-row" style="margin-bottom:6px; align-items:center;">
                     <label style="font-size:11px; opacity:0.8; margin-right:6px;">Flujo Auto:</label>
                     <select id="vm-flow-dir" style="flex:1; padding:3px 4px; border-radius:4px; background:#222; color:#fff; border:1px solid #444; font-size:11px;">
+                        <option value="auto">🤖 Auto (Matriz Inteligente)</option>
                         <option value="horizontal">➡️ Horizontal (X+1)</option>
                         <option value="vertical">⬇️ Vertical (Y+1)</option>
                     </select>
@@ -651,6 +656,26 @@
             } else if (window.iframeMatrixViewer && typeof window.iframeMatrixViewer.navigate === 'function') {
                 window.iframeMatrixViewer.navigate(1, 0);
                 updateStatus(`⏭️ Avanzado a siguiente frame`);
+            }
+        });
+
+        document.getElementById('vm-next-row').addEventListener('click', () => {
+            if (window.iframeMatrixViewer && typeof window.iframeMatrixViewer.navigate === 'function') {
+                window.iframeMatrixViewer.navigate(0, 1);
+                updateStatus(`⬇️ Avanzando a siguiente fila`);
+            } else {
+                updateStatus(`❌ MatrixViewer no disponible`);
+            }
+        });
+
+        const flowSelect = document.getElementById('vm-flow-dir');
+        if (window.autoAdvanceDLC && window.autoAdvanceDLC.flowDirection) {
+            flowSelect.value = window.autoAdvanceDLC.flowDirection;
+        }
+        flowSelect.addEventListener('change', (e) => {
+            if (window.autoAdvanceDLC && typeof window.autoAdvanceDLC.setFlowDirection === 'function') {
+                window.autoAdvanceDLC.setFlowDirection(e.target.value);
+                updateStatus(`🧭 Flujo auto: ${e.target.value}`);
             }
         });
 
@@ -780,10 +805,162 @@
     }
 
     function autoRegisterVideos() {
+        const isMatrix = Boolean(window.iframeMatrixViewer || document.querySelector('.iframe-cell'));
         detectVideos().forEach(video => {
             const params = extractParams(video.src, video.element);
-            if (params) {
+            if (params || isMatrix) {
                 registerVideo(video);
+            }
+        });
+    }
+
+    // =========================================================================
+    // AGENTE DE TELEMETRÍA Y CONTROL EN SUB-IFRAMES (CHILD -> PARENT BRIDGE)
+    // Se ejecuta dentro de hosts externos (zilla-networks, animeav1, voe, mp4upload, etc.)
+    // para reportar timeupdate/ended a la matriz padre evitando bloqueo CORS.
+    // =========================================================================
+
+    function startChildVideoAgent() {
+        console.log('[VM-DLC ChildAgent] Puente activo en sub-iframe:', window.location.hostname);
+
+        function postToParent(payload) {
+            try {
+                if (window.parent && window.parent !== window) {
+                    window.parent.postMessage({
+                        type: 'DLC_VIDEO_TELEMETRY',
+                        ...payload
+                    }, '*');
+                }
+            } catch (e) { }
+        }
+
+        function attachVideo(video) {
+            if (!video || video.dataset.dlcChildHooked) return;
+            video.dataset.dlcChildHooked = 'true';
+
+            let lastTimeSentAt = 0;
+            let endedSent = false;
+
+            const sendDuration = () => {
+                if (video.duration && !isNaN(video.duration) && isFinite(video.duration) && video.duration > 0) {
+                    postToParent({
+                        event: 'duration',
+                        duration: video.duration,
+                        currentTime: video.currentTime || 0
+                    });
+                }
+            };
+
+            const emitEnded = () => {
+                if (endedSent) return;
+                endedSent = true;
+                postToParent({
+                    event: 'ended',
+                    currentTime: video.currentTime || video.duration || 0,
+                    duration: video.duration || 0,
+                    ended: true
+                });
+            };
+
+            video.addEventListener('loadedmetadata', sendDuration);
+            video.addEventListener('durationchange', sendDuration);
+
+            video.addEventListener('timeupdate', () => {
+                const ct = video.currentTime || 0;
+                const dur = (video.duration && isFinite(video.duration)) ? video.duration : 0;
+
+                if (ct < 5) endedSent = false;
+
+                if (dur > 10 && ct >= dur - 0.5) {
+                    emitEnded();
+                    return;
+                }
+
+                const now = Date.now();
+                if (now - lastTimeSentAt >= 500) {
+                    lastTimeSentAt = now;
+                    postToParent({
+                        event: 'timeUpdate',
+                        currentTime: ct,
+                        duration: dur
+                    });
+                }
+            });
+
+            video.addEventListener('ended', emitEnded);
+
+            // Guardia periódica por si el reproductor intercepta o suprime eventos nativos
+            setInterval(() => {
+                if (!video.isConnected) return;
+                if (video.ended || (video.duration > 10 && isFinite(video.duration) && !video.paused && video.currentTime >= video.duration - 0.5)) {
+                    emitEnded();
+                }
+            }, 1000);
+
+            if (video.readyState >= 1) sendDuration();
+        }
+
+        function scanChildVideos() {
+            document.querySelectorAll('video').forEach(attachVideo);
+        }
+
+        scanChildVideos();
+        if (document.body || document.documentElement) {
+            new MutationObserver((mutations) => {
+                for (const m of mutations) {
+                    for (const node of m.addedNodes) {
+                        if (node.nodeType !== 1) continue;
+                        if (node.tagName === 'VIDEO') attachVideo(node);
+                        else if (node.querySelectorAll) node.querySelectorAll('video').forEach(attachVideo);
+                    }
+                }
+            }).observe(document.body || document.documentElement, { childList: true, subtree: true });
+        }
+        setInterval(scanChildVideos, 1500);
+
+        // Reenviar telemetría de sub-iframes anidados y obedecer comandos desde la matriz padre
+        window.addEventListener('message', (event) => {
+            const data = event.data;
+            if (!data || typeof data !== 'object') return;
+
+            // Relay multinivel (ej. host wrapper -> player iframe -> <video>)
+            if (data.type === 'DLC_VIDEO_TELEMETRY' && event.source !== window && event.source !== window.parent) {
+                postToParent(data);
+                return;
+            }
+
+            if (data.type === 'DLC_CHILD_COMMAND') {
+                const videos = Array.from(document.querySelectorAll('video'));
+                const targetVideo = videos.sort((a, b) => (b.clientWidth * b.clientHeight) - (a.clientWidth * a.clientHeight))[0];
+
+                if (targetVideo) {
+                    try {
+                        switch (data.action) {
+                            case 'play':
+                                targetVideo.play().catch(() => {});
+                                break;
+                            case 'pause':
+                                targetVideo.pause();
+                                break;
+                            case 'seek':
+                                if (typeof data.value === 'number') targetVideo.currentTime = data.value;
+                                break;
+                            case 'setRate':
+                                if (typeof data.value === 'number') targetVideo.playbackRate = data.value;
+                                break;
+                            case 'setMuted':
+                                targetVideo.muted = !!data.value;
+                                break;
+                        }
+                    } catch (e) { }
+                }
+
+                // Propagar hacia sub-iframes internos si el proveedor anida otro iframe
+                document.querySelectorAll('iframe').forEach(sub => {
+                    try {
+                        if (sub.contentWindow) sub.contentWindow.postMessage(data, '*');
+                    } catch (e) { }
+                });
             }
         });
     }
@@ -795,26 +972,49 @@
     async function main() {
         console.log('[VM-DLC] Iniciando ∞Iframes DLC Loader...');
 
-        // ═══ ANTI-DOBLE-CARGA ═══
-        // Si los módulos DLC ya están cargados (script.js auto-carga en matrices locales),
-        // saltar la inyección y solo activar el bridge + UI flotante.
-        if (window.dlcCoreEngine) {
-            console.log('[VM-DLC] ✅ DLC ya presente (script.js auto-carga detectada)');
-            console.log('[VM-DLC] Saltando inyección de scripts DLC...');
-        } else {
-            try {
-                console.log('[VM-DLC] Cargando módulos DLC desde repositorio...');
-                for (const script of DLC_SCRIPTS) {
-                    const url = `${RAW_BASE}/${script}`;
-                    console.log(`[VM-DLC] → ${script}`);
-                    await loadScript(url);
-                }
-                console.log('[VM-DLC] ✅ Todos los módulos DLC cargados');
+        // Detectar si estamos dentro de un iframe proveedor de video (no es una matriz ∞Iframes)
+        const isMatrixFrame = Boolean(
+            window.iframeMatrixViewer ||
+            window.urlRowsIframe ||
+            window.urlRowIframes ||
+            document.querySelector('script[src*="script.js"]') ||
+            document.querySelector('.iframe-container')
+        );
 
+        if (window !== window.top && !isMatrixFrame) {
+            startChildVideoAgent();
+            return;
+        }
+
+        // ═══ CARGA SELECTIVA SIN DUPLICACIÓN ═══
+        // Verifica cada módulo individualmente: si la página cargó skip-buttons/auto-skip
+        // pero omitió auto-advance.js (ej. Liar Liar.html), inyecta únicamente los faltantes.
+        try {
+            const coreItem = DLC_SCRIPTS[0];
+            if (!window[coreItem.globalKey] && !document.querySelector(`script[src*="${coreItem.file}"]`)) {
+                console.log(`[VM-DLC] Cargando ${coreItem.file} desde repositorio...`);
+                await loadScript(`${RAW_BASE}/${coreItem.file}`);
                 await waitForGlobal('dlcCoreEngine');
                 console.log('[VM-DLC] ✅ Core Engine inicializado');
-            } catch (error) {
-                console.error('[VM-DLC] Error durante la inicialización:', error);
+            }
+
+            const missingModules = DLC_SCRIPTS.slice(1).filter(({ file, globalKey }) => {
+                return !window[globalKey] && !document.querySelector(`script[src*="${file}"]`);
+            });
+
+            if (missingModules.length > 0) {
+                console.log(`[VM-DLC] Cargando ${missingModules.length} módulo(s) DLC faltante(s)...`);
+                for (const mod of missingModules) {
+                    console.log(`[VM-DLC] → ${mod.file}`);
+                    await loadScript(`${RAW_BASE}/${mod.file}`);
+                }
+                console.log('[VM-DLC] ✅ Módulos faltantes cargados');
+            } else {
+                console.log('[VM-DLC] ✅ Todos los módulos DLC ya presentes');
+            }
+        } catch (error) {
+            console.error('[VM-DLC] Error durante la inicialización:', error);
+            if (!window.dlcCoreEngine) {
                 initMinimalMode();
                 return;
             }

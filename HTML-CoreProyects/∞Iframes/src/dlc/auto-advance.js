@@ -11,7 +11,7 @@ class AutoAdvanceDLC {
         this.autoSkipOpOnArrival = true;
         this.defaultOpDuration = 90; // 90 segundos estándar para openings
         this.loopMatrix = false; // Bucle al llegar al final de toda la matriz
-        this.flowDirection = 'horizontal'; // 'horizontal' (X+1) o 'vertical' (Y+1)
+        this.flowDirection = (typeof window !== 'undefined' && window.autoAdvanceFlow) || 'auto'; // 'auto', 'horizontal' (X+1) o 'vertical' (Y+1)
         this.advancedVideos = new Set();
         this.cooldown = false;
         this.currentCoords = { x: 0, y: 0 };
@@ -24,7 +24,8 @@ class AutoAdvanceDLC {
         // Escuchar timeUpdate desde el Core Engine
         document.addEventListener('dlc:timeUpdate', (e) => {
             if (!this.enabled || this.cooldown) return;
-            const { videoId, element, config, currentTime } = e.detail;
+            const { videoId, element, config, currentTime, coords } = e.detail;
+            if (!this.isActiveMatrixElement(element, coords)) return;
 
             // Si el video se reinicia, permitir auto-avanzar de nuevo
             if (currentTime < 5 && this.advancedVideos.has(videoId)) {
@@ -38,6 +39,7 @@ class AutoAdvanceDLC {
         document.addEventListener('dlc:videoEnded', (e) => {
             if (!this.enabled || this.cooldown) return;
             const detail = e.detail || {};
+            if (!this.isActiveMatrixElement(detail.element, detail.coords)) return;
             this.triggerAdvance('Video finalizado (evento videoEnded)', detail.config || null, detail.element || null);
         });
 
@@ -50,6 +52,58 @@ class AutoAdvanceDLC {
 
         // Exponer en window para control desde UI/Panel
         window.autoAdvanceDLC = this;
+    }
+
+    /**
+     * Comprueba que el evento de video provenga de la celda actualmente visible en la matriz
+     * (evita que un iframe inactivo en segundo plano secuestre la navegación).
+     */
+    isActiveMatrixElement(element, coords = null) {
+        const viewer = window.iframeMatrixViewer;
+        if (!viewer || !viewer.currentPosition) return true;
+        if (element && element.isConnected === false) return false;
+
+        let elCoords = coords || (element && element._dlcCoords) || null;
+        if (!elCoords && element && typeof element.closest === 'function') {
+            const cell = element.closest('.iframe-cell');
+            if (cell && cell.dataset.x !== undefined && cell.dataset.y !== undefined) {
+                elCoords = { x: parseInt(cell.dataset.x, 10), y: parseInt(cell.dataset.y, 10) };
+            }
+        }
+
+        if (!elCoords || typeof elCoords.x !== 'number' || typeof elCoords.y !== 'number') {
+            return true;
+        }
+
+        return elCoords.x === viewer.currentPosition.x && elCoords.y === viewer.currentPosition.y;
+    }
+
+    /**
+     * Detecta si una matriz 2D está organizada con episodios por fila (Y) y servidores espejos por columna (X),
+     * como en Liar Liar.html (12 filas × 5 servidores distintos por fila).
+     */
+    isMirrorColumnsMatrix(matrix) {
+        if (!Array.isArray(matrix) || matrix.length <= 1) return false;
+        const firstRow = matrix[0];
+        if (!Array.isArray(firstRow) || firstRow.length <= 1) return false;
+
+        const getHost = (url) => {
+            if (typeof url !== 'string') return '';
+            try { return new URL(url).hostname; } catch (e) { return ''; }
+        };
+
+        const rowHosts = new Set(firstRow.map(getHost).filter(Boolean));
+        if (rowHosts.size < 2) return false;
+
+        // Verificar si al bajar de fila en la misma columna se mantiene el mismo proveedor
+        let matchingColumnHosts = 0;
+        for (let x = 0; x < Math.min(firstRow.length, (matrix[1] || []).length); x++) {
+            const h0 = getHost(firstRow[x]);
+            const h1 = getHost(matrix[1][x]);
+            if (h0 && h1 && h0 === h1) matchingColumnHosts++;
+        }
+
+        return matchingColumnHosts >= 1;
     }
 
     setEnabled(val) {
@@ -66,7 +120,11 @@ class AutoAdvanceDLC {
     }
 
     setFlowDirection(dir) {
-        this.flowDirection = (dir === 'vertical' || dir === 'v' || dir === 'down') ? 'vertical' : 'horizontal';
+        if (dir === 'auto') {
+            this.flowDirection = 'auto';
+        } else {
+            this.flowDirection = (dir === 'vertical' || dir === 'v' || dir === 'down') ? 'vertical' : 'horizontal';
+        }
         console.log(`[AutoAdvanceDLC] Dirección de flujo establecida a: ${this.flowDirection}`);
     }
 
@@ -151,29 +209,49 @@ class AutoAdvanceDLC {
             nextX = x + dx;
             nextY = y + dy;
         }
-        // 3. Secuencia sucesiva natural (Horizontal o Vertical):
+        // 3. Secuencia sucesiva natural (Auto / Horizontal / Vertical):
         else {
-            const isVerticalFlow = (config && config.next && (config.next.flow === 'vertical' || config.next.type === 'vertical')) ||
-                                   (config && config.flow === 'vertical') ||
-                                   this.flowDirection === 'vertical';
+            const isMirrorLayout = this.isMirrorColumnsMatrix(currentMatrix);
+            const isSingleRow = currentMatrix.length === 1;
+            const isSingleCol = currentMatrix.every(r => Array.isArray(r) && r.length <= 1);
+
+            let isVerticalFlow = false;
+            if (config && config.next && (config.next.flow === 'vertical' || config.next.type === 'vertical')) {
+                isVerticalFlow = true;
+            } else if (config && config.next && (config.next.flow === 'horizontal' || config.next.type === 'horizontal')) {
+                isVerticalFlow = false;
+            } else if (config && config.flow === 'vertical') {
+                isVerticalFlow = true;
+            } else if (config && config.flow === 'horizontal') {
+                isVerticalFlow = false;
+            } else if (this.flowDirection === 'vertical') {
+                isVerticalFlow = true;
+            } else if (this.flowDirection === 'horizontal') {
+                isVerticalFlow = false;
+            } else {
+                // Modo 'auto': 1xN -> horizontal, Nx1 -> vertical, Matriz 2D con servidores espejos en columnas -> vertical (Y+1)
+                if (isSingleRow) isVerticalFlow = false;
+                else if (isSingleCol || isMirrorLayout) isVerticalFlow = true;
+                else isVerticalFlow = false;
+            }
 
             if (isVerticalFlow) {
-                // Recorrido vertical sensitivo: avanzar de arriba a abajo en la misma columna
+                // Recorrido vertical sensitivo: avanzar de arriba a abajo en la misma columna (siguiente episodio)
                 if (y + 1 < currentMatrix.length && currentMatrix[y + 1] && x < currentMatrix[y + 1].length) {
                     nextX = x;
                     nextY = y + 1;
-                } else if (x + 1 < currentRow.length) {
-                    // Fin de columna: saltar arriba de la siguiente columna horizontal
+                } else if (!isMirrorLayout && x + 1 < currentRow.length) {
+                    // Fin de columna en matriz general: saltar arriba de la siguiente columna horizontal
                     nextX = x + 1;
                     nextY = 0;
                 } else {
-                    // Fin de toda la matriz
+                    // Fin de toda la serie / matriz
                     if (this.loopMatrix) {
-                        nextX = 0;
+                        nextX = isMirrorLayout ? x : 0;
                         nextY = 0;
-                        console.log('[AutoAdvanceDLC] 🔄 Bucle de matriz: reiniciando en [0, 0]');
+                        console.log(`[AutoAdvanceDLC] 🔄 Bucle de matriz: reiniciando en [${nextX}, ${nextY}]`);
                     } else {
-                        console.log('[AutoAdvanceDLC] 🏁 Fin de la matriz vertical alcanzado.');
+                        console.log('[AutoAdvanceDLC] 🏁 Fin de la lista de episodios alcanzado.');
                         if (typeof viewer.showNotification === 'function') {
                             viewer.showNotification('🏁 Fin de la lista de episodios');
                         }
@@ -181,7 +259,7 @@ class AutoAdvanceDLC {
                     }
                 }
             } else {
-                // Recorrido horizontal natural: avanzar fila a fila
+                // Recorrido horizontal natural: avanzar columna a columna
                 if (x + 1 < currentRow.length) {
                     // Siguiente columna en la misma fila
                     nextX = x + 1;
@@ -280,6 +358,7 @@ class AutoAdvanceDLC {
             const videoElement = activeCell ? activeCell.querySelector('iframe, video') : null;
 
             if (videoElement) {
+                videoElement._dlcEndedDispatched = false;
                 this.initiateVideoAndSkipOp(videoElement, targetUrl);
             }
         }, 600);

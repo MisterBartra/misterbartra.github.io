@@ -128,8 +128,25 @@ class DLCCoreEngine {
             const src = iframe.src || '';
             if (this.isIgnoredFrame(src)) return;
             if (src.includes('#')) {
-                this.processVideoElement(iframe, src);
+                const cell = iframe.closest ? iframe.closest('.iframe-cell') : null;
+                const coords = cell && cell.dataset.x !== undefined && cell.dataset.y !== undefined
+                    ? { x: parseInt(cell.dataset.x, 10), y: parseInt(cell.dataset.y, 10) }
+                    : null;
+                this.processVideoElement(iframe, src, coords);
             }
+        });
+
+        // 1b. Buscar iframes dentro de celdas de matriz ∞Iframes aunque no tengan parámetros #
+        const matrixIframes = document.querySelectorAll('.iframe-cell iframe');
+        matrixIframes.forEach(iframe => {
+            const src = iframe.src || '';
+            if (!src || src === 'about:blank' || this.isIgnoredFrame(src)) return;
+            if (iframe._dlcProcessed) return;
+            const cell = iframe.closest ? iframe.closest('.iframe-cell') : null;
+            const coords = cell && cell.dataset.x !== undefined && cell.dataset.y !== undefined
+                ? { x: parseInt(cell.dataset.x, 10), y: parseInt(cell.dataset.y, 10) }
+                : null;
+            this.processVideoElement(iframe, src, coords);
         });
 
         // 2. Buscar videos HTML5 con data-video-params
@@ -464,6 +481,30 @@ class DLCCoreEngine {
             }
             if (typeof data !== 'object' || data === null) return;
 
+            // Telemetría universal desde ViolentMonkey Child Agent (hosts anime / HTML5 cross-origin)
+            if (data.type === 'DLC_VIDEO_TELEMETRY') {
+                if (typeof data.duration === 'number' && data.duration > 0) {
+                    this.knownDurations.set(videoId, data.duration);
+                    this.resolveRelativeTimings(videoId, config, element);
+                }
+                if (typeof data.currentTime === 'number' && !isNaN(data.currentTime)) {
+                    element._dlcCurrentTime = data.currentTime;
+                    if (data.currentTime < 5) {
+                        element._dlcEndedDispatched = false;
+                    }
+                    if (data.event === 'timeUpdate') {
+                        pollTime();
+                    }
+                }
+                if (data.event === 'ended' && !element._dlcEndedDispatched) {
+                    element._dlcEndedDispatched = true;
+                    document.dispatchEvent(new CustomEvent('dlc:videoEnded', {
+                        detail: { videoId, element, config, coords: element._dlcCoords || null }
+                    }));
+                }
+                return;
+            }
+
             // YouTube infoDelivery: envía currentTime/duration en data.info
             if (data.event === 'infoDelivery' && data.info) {
                 if (data.info.currentTime !== undefined) {
@@ -695,9 +736,14 @@ class DLCCoreEngine {
                     value: targetSeconds
                 }, '*');
             }
-            // Generic fallback
+            // Generic fallback + ViolentMonkey Child Agent
             else {
                 try {
+                    element.contentWindow.postMessage({
+                        type: 'DLC_CHILD_COMMAND',
+                        action: 'seek',
+                        value: targetSeconds
+                    }, '*');
                     element.contentWindow.postMessage({
                         method: 'seek',
                         time: targetSeconds
@@ -722,6 +768,14 @@ class DLCCoreEngine {
                     func: muted ? 'mute' : 'unMute',
                     args: []
                 }), '*');
+            } else {
+                try {
+                    element.contentWindow.postMessage({
+                        type: 'DLC_CHILD_COMMAND',
+                        action: 'setMuted',
+                        value: !!muted
+                    }, '*');
+                } catch (e) { /* CORS */ }
             }
         }
     }
@@ -745,7 +799,10 @@ class DLCCoreEngine {
             } else if (src.includes('vimeo.com')) {
                 element.contentWindow.postMessage({ method: 'pause' }, '*');
             } else {
-                try { element.contentWindow.postMessage({ method: 'pause' }, '*'); } catch (e) {}
+                try {
+                    element.contentWindow.postMessage({ type: 'DLC_CHILD_COMMAND', action: 'pause' }, '*');
+                    element.contentWindow.postMessage({ method: 'pause' }, '*');
+                } catch (e) {}
             }
         }
     }
@@ -769,7 +826,10 @@ class DLCCoreEngine {
             } else if (src.includes('vimeo.com')) {
                 element.contentWindow.postMessage({ method: 'play' }, '*');
             } else {
-                try { element.contentWindow.postMessage({ method: 'play' }, '*'); } catch (e) {}
+                try {
+                    element.contentWindow.postMessage({ type: 'DLC_CHILD_COMMAND', action: 'play' }, '*');
+                    element.contentWindow.postMessage({ method: 'play' }, '*');
+                } catch (e) {}
             }
         }
     }
@@ -786,6 +846,14 @@ class DLCCoreEngine {
                     func: 'setPlaybackRate',
                     args: [rate]
                 }), '*');
+            } else {
+                try {
+                    element.contentWindow.postMessage({
+                        type: 'DLC_CHILD_COMMAND',
+                        action: 'setRate',
+                        value: rate
+                    }, '*');
+                } catch (e) { /* CORS */ }
             }
         }
     }

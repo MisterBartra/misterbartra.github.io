@@ -3280,37 +3280,42 @@ document.addEventListener('DOMContentLoaded', () => {
 
 	// ═══════════════════════════════════════════════════════════════════
 	// AUTO-CARGA DE MÓDULOS DLC
-	// Detecta si los módulos DLC están cargados; si no, los inyecta
-	// automáticamente usando la ruta relativa de este script.js
+	// Verifica individualmente cada módulo DLC (core, skip, auto-advance, etc.)
+	// e inyecta automáticamente los que falten usando la ruta de este script.js
 	// ═══════════════════════════════════════════════════════════════════
-	if (!window.dlcCoreEngine) {
-		// Resolver la ruta base hacia /src/dlc/ desde la ubicación de script.js
-		const scripts = document.querySelectorAll('script[src*="script.js"]');
-		const lastScript = scripts[scripts.length - 1];
-		let dlcBasePath = './src/dlc/'; // fallback por defecto
+	const scripts = document.querySelectorAll('script[src*="script.js"]');
+	const lastScript = scripts[scripts.length - 1];
+	let dlcBasePath = './src/dlc/'; // fallback por defecto
 
-		if (lastScript && lastScript.src) {
-			// script.js está en .../src/script.js → dlc está en .../src/dlc/
-			dlcBasePath = lastScript.src.replace(/script\.js.*$/, 'dlc/');
-		}
+	if (lastScript && lastScript.src) {
+		// script.js está en .../src/script.js → dlc está en .../src/dlc/
+		dlcBasePath = lastScript.src.replace(/script\.js.*$/, 'dlc/');
+	}
 
-		const dlcModules = [
-			'core-engine.js',    // ← Debe cargarse PRIMERO (instancia window.dlcCoreEngine)
-			'skip-buttons.js',
-			'auto-skip.js',
-			'auto-advance.js',
-			'video-loop.js',
-			'video-modifiers.js',
-			'video-chapters.js'
-		];
+	const dlcModuleChecks = [
+		{ file: 'core-engine.js',     globalKey: 'dlcCoreEngine' },
+		{ file: 'skip-buttons.js',    globalKey: 'skipButtonsDLC' },
+		{ file: 'auto-skip.js',       globalKey: 'autoSkipDLC' },
+		{ file: 'auto-advance.js',    globalKey: 'autoAdvanceDLC' },
+		{ file: 'video-loop.js',      globalKey: 'videoLoopDLC' },
+		{ file: 'video-modifiers.js', globalKey: 'videoModifiersDLC' },
+		{ file: 'video-chapters.js',  globalKey: 'videoChaptersDLC' }
+	];
 
-		dlcModules.forEach(moduleName => {
+	const missingModules = dlcModuleChecks.filter(({ file, globalKey }) => {
+		if (window[globalKey]) return false;
+		const existing = document.querySelector(`script[src*="${file}"]`);
+		return !existing;
+	});
+
+	if (missingModules.length > 0) {
+		missingModules.forEach(({ file }) => {
 			const script = document.createElement('script');
-			script.src = dlcBasePath + moduleName;
+			script.src = dlcBasePath + file;
 			script.async = false; // Mantener orden de carga
 			document.head.appendChild(script);
 		});
 
-		console.log(`[DLC] Auto-cargando ${dlcModules.length} módulos desde: ${dlcBasePath}`);
+		console.log(`[DLC] Auto-cargando ${missingModules.length} módulo(s) faltante(s) desde: ${dlcBasePath}`);
 	}
 });
